@@ -2402,6 +2402,9 @@ struct client {
 	int			 mux_output_paused;
 	int			 mux_saw_sync_end;
 	uint64_t		 mux_last_flush_ms;
+	uint64_t		 mux_imm_window_ms;
+	size_t			 mux_imm_bytes;
+	u_int			 mux_imm_flushes;
 	uint64_t		 mux_hold_since_ms;
 	uint64_t		 mux_flush_deadline_ms;
 	struct event		 mux_flush_timer;

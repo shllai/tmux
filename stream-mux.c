@@ -48,6 +48,7 @@
 
 /* Adaptive 60 Hz frame pacing thresholds. */
 #define STREAM_MUX_IMMEDIATE_MAX	256
+#define STREAM_MUX_IMMEDIATE_MAX_FLUSHES 4
 #define STREAM_MUX_FRAME_MS		16
 #define STREAM_MUX_SYNC_MAX_MS		32
 #define STREAM_MUX_MAX_SYNC_HOLD	(4 * STREAM_MUX_CHUNK_SIZE)
@@ -956,8 +957,9 @@ stream_mux_flush_client_now(struct client *c, int record_time)
 	struct stream_mux	*mux = c->stream_mux;
 	struct evbuffer		*evb = c->tty.out;
 	uint8_t			 buf[STREAM_MUX_CHUNK_SIZE];
-	size_t			 avail, chunk;
+	size_t			 avail, chunk, sent_bytes = 0;
 	int			 n, sent = 0;
+	uint64_t		 now;
 
 	c->mux_pending_flush = 0;
 	c->mux_output_paused = 0;
@@ -992,10 +994,39 @@ stream_mux_flush_client_now(struct client *c, int record_time)
 		stream_mux_send_frame(mux, STREAM_MUX_OP_DATA_OUT,
 		    c->mux_stream_id, buf, (uint32_t)n);
 		sent = 1;
+		sent_bytes += (size_t)n;
 	}
 
-	if (sent && record_time)
-		c->mux_last_flush_ms = get_timer();
+	if (sent) {
+		if (record_time) {
+			now = get_timer();
+			c->mux_last_flush_ms = now;
+			if (c->mux_imm_window_ms == 0 ||
+			    now < c->mux_imm_window_ms ||
+			    now - c->mux_imm_window_ms >= STREAM_MUX_FRAME_MS) {
+				c->mux_imm_window_ms = now;
+				c->mux_imm_bytes =
+				    sent_bytes >= STREAM_MUX_IMMEDIATE_MAX ?
+				    STREAM_MUX_IMMEDIATE_MAX : sent_bytes;
+				c->mux_imm_flushes = 1;
+			} else {
+				if (sent_bytes >= STREAM_MUX_IMMEDIATE_MAX ||
+				    c->mux_imm_bytes >=
+				    STREAM_MUX_IMMEDIATE_MAX - sent_bytes)
+					c->mux_imm_bytes =
+					    STREAM_MUX_IMMEDIATE_MAX;
+				else
+					c->mux_imm_bytes += sent_bytes;
+				if (c->mux_imm_flushes <
+				    STREAM_MUX_IMMEDIATE_MAX_FLUSHES)
+					c->mux_imm_flushes++;
+			}
+		} else {
+			c->mux_imm_window_ms = 0;
+			c->mux_imm_bytes = 0;
+			c->mux_imm_flushes = 0;
+		}
+	}
 	if (EVBUFFER_LENGTH(evb) == 0)
 		c->mux_hold_since_ms = 0;
 
@@ -1007,19 +1038,23 @@ stream_mux_flush_client_now(struct client *c, int record_time)
 
 /*
  * Adaptive 60 Hz frame pacing decision for one virtual client:
- *   - Small interactive output (<= 256 B, not inside TTY_SYNCING, >= 16 ms
- *     since last flush) flushes immediately for zero added echo latency.
+ *   - Small interactive output outside TTY_SYNCING flushes immediately while
+ *     within the per-16 ms window budget (<= STREAM_MUX_IMMEDIATE_MAX bytes
+ *     and < STREAM_MUX_IMMEDIATE_MAX_FLUSHES flushes), so multi-chunk
+ *     interactive echoes (e.g. Enter newline + shell/cat echo + next key)
+ *     never incur cascading 16 ms timer holds.
  *   - Completed synchronized frames (\e[?2026l) outside an active 16 ms window
  *     flush immediately; rapid >60 Hz sync frames coalesce to 16 ms.
- *   - Larger bursts, in-flight TTY_SYNCING, and second writes within a 16 ms
- *     frame coalesce in tty.out up to STREAM_MUX_CHUNK_SIZE / 16 ms (32 ms
+ *   - Larger bursts, in-flight TTY_SYNCING, and writes past the interactive
+ *     budget coalesce in tty.out up to STREAM_MUX_CHUNK_SIZE / 16 ms (32 ms
  *     hard cap for unclosed \e[?2026h).
  */
 static void
 stream_mux_try_flush_client(struct client *c, uint64_t now)
 {
-	size_t		len;
-	uint64_t	since_flush, since_hold, delay_ms;
+	size_t		len, imm_used;
+	u_int		imm_flushes;
+	uint64_t	since_flush, since_imm, since_hold, delay_ms;
 	int		idle_window;
 
 	if (c->stream_mux == NULL || c->stream_mux->closing ||
@@ -1040,9 +1075,18 @@ stream_mux_try_flush_client(struct client *c, uint64_t now)
 
 	since_flush = (c->mux_last_flush_ms == 0) ? STREAM_MUX_FRAME_MS :
 	    (now >= c->mux_last_flush_ms ? now - c->mux_last_flush_ms : 0);
+	since_imm = (c->mux_imm_window_ms == 0) ? STREAM_MUX_FRAME_MS :
+	    (now >= c->mux_imm_window_ms ? now - c->mux_imm_window_ms : 0);
 	since_hold = (now >= c->mux_hold_since_ms) ?
 	    now - c->mux_hold_since_ms : 0;
 	idle_window = (since_flush >= STREAM_MUX_FRAME_MS);
+	if (since_imm >= STREAM_MUX_FRAME_MS) {
+		imm_used = 0;
+		imm_flushes = 0;
+	} else {
+		imm_used = c->mux_imm_bytes;
+		imm_flushes = c->mux_imm_flushes;
+	}
 
 	if (c->tty.flags & TTY_SYNCING) {
 		if (since_hold >= STREAM_MUX_SYNC_MAX_MS ||
@@ -1060,7 +1104,9 @@ stream_mux_try_flush_client(struct client *c, uint64_t now)
 		return;
 	}
 
-	if (len <= STREAM_MUX_IMMEDIATE_MAX && idle_window) {
+	if (len <= STREAM_MUX_IMMEDIATE_MAX &&
+	    imm_flushes < STREAM_MUX_IMMEDIATE_MAX_FLUSHES &&
+	    imm_used <= STREAM_MUX_IMMEDIATE_MAX - len) {
 		stream_mux_flush_client_now(c, 1);
 		return;
 	}
@@ -1333,6 +1379,9 @@ stream_mux_handle_open(struct stream_mux *mux, uint32_t stream_id,
 	c->mux_hold_since_ms = 0;
 	c->mux_saw_sync_end = 0;
 	c->mux_last_flush_ms = 0;
+	c->mux_imm_window_ms = 0;
+	c->mux_imm_bytes = 0;
+	c->mux_imm_flushes = 0;
 	if (EVBUFFER_LENGTH(c->tty.out) > 0)
 		evbuffer_drain(c->tty.out, EVBUFFER_LENGTH(c->tty.out));
 	c->tty.flags &= ~TTY_SYNCING;
@@ -1408,6 +1457,9 @@ stream_mux_handle_switch(struct stream_mux *mux, uint32_t stream_id,
 	c->mux_hold_since_ms = 0;
 	c->mux_saw_sync_end = 0;
 	c->mux_last_flush_ms = 0;
+	c->mux_imm_window_ms = 0;
+	c->mux_imm_bytes = 0;
+	c->mux_imm_flushes = 0;
 	if (EVBUFFER_LENGTH(c->tty.out) > 0)
 		evbuffer_drain(c->tty.out, EVBUFFER_LENGTH(c->tty.out));
 	c->tty.flags &= ~TTY_SYNCING;
@@ -1488,6 +1540,9 @@ stream_mux_handle_switch(struct stream_mux *mux, uint32_t stream_id,
 	c->mux_hold_since_ms = 0;
 	c->mux_saw_sync_end = 0;
 	c->mux_last_flush_ms = 0;
+	c->mux_imm_window_ms = 0;
+	c->mux_imm_bytes = 0;
+	c->mux_imm_flushes = 0;
 	if (EVBUFFER_LENGTH(c->tty.out) > 0)
 		evbuffer_drain(c->tty.out, EVBUFFER_LENGTH(c->tty.out));
 	c->tty.flags &= ~TTY_SYNCING;
@@ -1618,6 +1673,9 @@ stream_mux_handle_credit(struct stream_mux *mux, uint32_t stream_id,
 		c->tty.flags &= ~TTY_BLOCK;
 		c->tty.discarded = 0;
 		c->mux_last_flush_ms = 0;
+		c->mux_imm_window_ms = 0;
+		c->mux_imm_bytes = 0;
+		c->mux_imm_flushes = 0;
 		server_client_redraw_now(c);
 		stream_mux_flush_client_now(c, 0);
 		return;
