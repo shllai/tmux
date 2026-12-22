@@ -1,6 +1,6 @@
 # The Grid Project | Native pane protocol v0
 
-**Draft for two independent implementations · 2026-12-22.** This document proposes a first interoperable subset. No endpoint ships with this document. The [HexoKit plan](https://github.com/shllai/hexokit/blob/grid/fab/plans/sahil/26-12-22-the-grid-project.md) owns scope and measurements. This file owns the wire format. Pin the same revision in the encoder, reference decoder and later browser tests.
+**Draft for two independent implementations · 2026-12-22.** This document proposes a first interoperable subset. No endpoint ships with this document. The [HexoKit plan](https://github.com/shllai/hexokit/blob/grid/fab/plans/sahil/grid/26-12-22-the-grid-project.md) owns scope and measurements. This file owns the wire format. Pin the same revision in the encoder, reference decoder and later browser tests.
 
 ## First usable cut
 
