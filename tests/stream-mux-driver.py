@@ -843,10 +843,190 @@ def main():
         if sync_frames > 10:
             fail(f"40 rapid sync TUI frames failed to coalesce (got {sync_frames} OP_DATA frames, expected <= 10)")
 
+        # (d) Post-Enter gap sweep (0, 15, 16, 17, 25, 100 ms) on cat with realistic
+        #     batched credit (16 KiB): Enter emits newline + cat line echo as two small
+        #     writes; neither should arm a cascading 16 ms timer that delays the next key.
+        w_cat_gap = tmux_cmd(
+            tmux_bin, sock, "new-window", "-d", "-t", "s1", "-P", "-F", "#{window_id}", "cat"
+        ).stdout.strip()
+        time.sleep(0.15)
+        mux_pace.send(OP_OPEN, 32, {"window_id": w_cat_gap, "cols": 80, "rows": 24, "isolate": True})
+        collect_initial_paint(mux_pace, 32)
+        gap_acked = 0
+        def maybe_ack_gap(n):
+            nonlocal gap_acked
+            gap_acked += n
+            if gap_acked >= 16384:
+                mux_pace.send(OP_CREDIT, 32, struct.pack("!I", gap_acked))
+                gap_acked = 0
+
+        gap_summary = {}
+        for gap_ms in (0, 15, 16, 17, 25, 100):
+            latencies = []
+            for idx_g in range(8):
+                ch_g = b"x" if idx_g % 2 == 0 else b"o"
+                mux_pace.send(OP_DATA, 32, b"\r")
+                if gap_ms > 0:
+                    g_dl = time.monotonic() + gap_ms / 1000.0
+                    while True:
+                        rem = g_dl - time.monotonic()
+                        if rem <= 0:
+                            break
+                        it = mux_pace.recv(timeout=rem)
+                        if it is None:
+                            break
+                        if it == "EOF":
+                            fail("unexpected EOF during post-Enter gap sweep")
+                        if it[0] == OP_DATA_OUT and it[1] == 32:
+                            maybe_ack_gap(len(it[2]))
+                t_g0 = time.monotonic()
+                mux_pace.send(OP_DATA, 32, ch_g)
+                seen_g = bytearray()
+                dl_g = t_g0 + 1.0
+                while True:
+                    rem = dl_g - time.monotonic()
+                    if rem <= 0:
+                        fail(f"post-Enter gap={gap_ms}ms echo timeout for {ch_g!r}")
+                    it = mux_pace.recv(timeout=rem)
+                    if it is None:
+                        continue
+                    if it == "EOF":
+                        fail("unexpected EOF waiting for post-Enter echo")
+                    if it[0] == OP_DATA_OUT and it[1] == 32:
+                        maybe_ack_gap(len(it[2]))
+                        seen_g.extend(it[2])
+                        if ch_g in it[2]:
+                            latencies.append((time.monotonic() - t_g0) * 1000.0)
+                            break
+                time.sleep(0.025)
+                while True:
+                    it = mux_pace.recv(timeout=0.005)
+                    if it is None or it == "EOF":
+                        break
+                    if it[0] == OP_DATA_OUT and it[1] == 32:
+                        maybe_ack_gap(len(it[2]))
+            latencies.sort()
+            med_g = latencies[len(latencies) // 2]
+            max_g = latencies[-1]
+            gap_summary[gap_ms] = (round(med_g, 2), round(max_g, 2))
+            if med_g >= 5.0:
+                fail(f"post-Enter gap={gap_ms}ms echo delayed (median={med_g:.2f}ms, max={max_g:.2f}ms, all={[round(x, 2) for x in latencies]})")
+
+        # (e) Rapid typing (5 ms cadence) preserves strict byte order without duplication.
+        mux_pace.send(OP_DATA, 32, b"\r")
+        time.sleep(0.03)
+        while mux_pace.recv(timeout=0.005) is not None:
+            pass
+        rapid_seq = b"abcdefghij0123456789"
+        rapid_echo = bytearray()
+        for idx_r in range(len(rapid_seq)):
+            ch_r = rapid_seq[idx_r:idx_r + 1]
+            mux_pace.send(OP_DATA, 32, ch_r)
+            dl_r = time.monotonic() + 1.0
+            while True:
+                it = mux_pace.recv(timeout=max(0.01, dl_r - time.monotonic()))
+                if it is None:
+                    if time.monotonic() >= dl_r:
+                        fail(f"rapid typing timeout at {ch_r!r}")
+                    continue
+                if it == "EOF":
+                    fail("unexpected EOF during rapid typing")
+                if it[0] == OP_DATA_OUT and it[1] == 32:
+                    maybe_ack_gap(len(it[2]))
+                    rapid_echo.extend(it[2])
+                    if ch_r in it[2]:
+                        break
+            time.sleep(0.005)
+        mux_pace.send(OP_DATA, 32, b"\r")
+        time.sleep(0.05)
+        while True:
+            it = mux_pace.recv(timeout=0.01)
+            if it is None or it == "EOF":
+                break
+            if it[0] == OP_DATA_OUT and it[1] == 32:
+                maybe_ack_gap(len(it[2]))
+                rapid_echo.extend(it[2])
+        pane_txt = tmux_cmd(tmux_bin, sock, "capture-pane", "-t", w_cat_gap, "-p").stdout
+        if rapid_seq.decode("ascii") not in pane_txt:
+            fail(f"rapid typing ordering/duplication mismatch in pane:\n{pane_txt}")
+        if pane_txt.count(rapid_seq.decode("ascii")) < 2:
+            fail(f"expected cat echo + output of rapid sequence in pane:\n{pane_txt}")
+
+        # (f) Fair service: post-Enter echo on sid 32 while sibling sid 33 floods continuously.
+        w_flood_sib = tmux_cmd(
+            tmux_bin, sock, "new-window", "-d", "-t", "s1", "-P", "-F", "#{window_id}",
+            "sh -c \"yes 'SIBLING_FLOOD_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ' | head -n 30000\""
+        ).stdout.strip()
+        mux_pace.send(OP_OPEN, 33, {"window_id": w_flood_sib, "cols": 80, "rows": 24, "isolate": True, "initial_credit": 65536})
+        sib_bytes = 0
+        sib_acked = 0
+        fair_latencies = []
+        # Wait for sid 33 OP_OPENED
+        dl_fo = time.monotonic() + 2.0
+        while time.monotonic() < dl_fo:
+            it = mux_pace.recv(timeout=0.1)
+            if it is not None and it != "EOF":
+                if it[0] == OP_OPENED and it[1] == 33:
+                    break
+                if it[0] == OP_DATA_OUT and it[1] == 33:
+                    sib_bytes += len(it[2])
+                    sib_acked += len(it[2])
+                    if sib_acked >= 16384:
+                        mux_pace.send(OP_CREDIT, 33, struct.pack("!I", sib_acked))
+                        sib_acked = 0
+        for idx_f in range(10):
+            ch_f = b"p" if idx_f % 2 == 0 else b"q"
+            mux_pace.send(OP_DATA, 32, b"\r")
+            g_dl = time.monotonic() + 0.025
+            while time.monotonic() < g_dl:
+                it = mux_pace.recv(timeout=max(0.002, g_dl - time.monotonic()))
+                if it is None or it == "EOF":
+                    break
+                if it[0] == OP_DATA_OUT:
+                    if it[1] == 32:
+                        maybe_ack_gap(len(it[2]))
+                    elif it[1] == 33:
+                        sib_bytes += len(it[2])
+                        sib_acked += len(it[2])
+                        if sib_acked >= 16384:
+                            mux_pace.send(OP_CREDIT, 33, struct.pack("!I", sib_acked))
+                            sib_acked = 0
+            t_f0 = time.monotonic()
+            mux_pace.send(OP_DATA, 32, ch_f)
+            dl_f = t_f0 + 1.0
+            while True:
+                it = mux_pace.recv(timeout=max(0.01, dl_f - time.monotonic()))
+                if it is None:
+                    if time.monotonic() >= dl_f:
+                        fail("fair-service echo under sibling flood timed out")
+                    continue
+                if it == "EOF":
+                    fail("unexpected EOF during fair-service test")
+                if it[0] == OP_DATA_OUT:
+                    if it[1] == 33:
+                        sib_bytes += len(it[2])
+                        sib_acked += len(it[2])
+                        if sib_acked >= 16384:
+                            mux_pace.send(OP_CREDIT, 33, struct.pack("!I", sib_acked))
+                            sib_acked = 0
+                    elif it[1] == 32:
+                        maybe_ack_gap(len(it[2]))
+                        if ch_f in it[2]:
+                            fair_latencies.append((time.monotonic() - t_f0) * 1000.0)
+                            break
+        fair_latencies.sort()
+        fair_med = fair_latencies[len(fair_latencies) // 2]
+        fair_limit = 50.0 if os.environ.get("ASAN_OPTIONS") else 8.0
+        if fair_med >= fair_limit or sib_bytes < 32768:
+            fail(f"fair-service under sibling flood failed: echo_med={fair_med:.2f}ms (limit={fair_limit}), sib_bytes={sib_bytes}")
+        passed(f"post-Enter gap sweep (0/15/16/17/25/100ms)={gap_summary}, rapid typing ordered, fair-service echo_med={fair_med:.2f}ms with sib_bytes={sib_bytes}")
+
         mux_pace.close_stdin()
         mux_pace.wait_exit(timeout=2.0)
         tmux_cmd(tmux_bin, sock, "kill-window", "-t", w_echo)
         tmux_cmd(tmux_bin, sock, "kill-window", "-t", w_burst)
+        tmux_cmd(tmux_bin, sock, "kill-window", "-t", w_cat_gap)
+        tmux_cmd(tmux_bin, sock, "kill-window", "-t", w_flood_sib, check=False)
         os.unlink(burst_helper.name)
         passed(
             f"adaptive 60 Hz pacing coalesced 100-write burst -> {burst_frames} frames "
